@@ -1,0 +1,297 @@
+\documentclass[11pt]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage{booktabs}
+\usepackage{hyperref}
+\usepackage{amsmath}
+
+\title{Memory-Guard: Local-First Proactive Memory Safety for LLM Fine-Tuning and Inference Serving}
+\author{Guru Prasad Venkataraghavan}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Large-language-model systems fail under memory pressure in ways that are both
+common and operationally expensive. Fine-tuning workloads terminate with
+out-of-memory exceptions on CUDA, stall under swap pressure on Apple Silicon,
+or are killed by container memory limits. Inference servers fail differently:
+misconfigured KV-cache budgets trigger admission failures, scheduler
+preemptions, and abrupt service instability long after deployment. We present
+\textit{memory-guard}, a local-first software system for proactive memory
+safety across both training and serving. The system combines (1) formula-based
+preflight estimation for training and inference, (2) runtime monitoring that
+emits warning and shed-load signals without mutating the serving engine, and
+(3) lightweight online adaptation through calibration and a contextual bandit
+policy. The implementation is exposed as a Python package with framework
+adapters for HuggingFace, Unsloth, vLLM, and SGLang, plus Kubernetes and
+watchdog integration paths. We release a reproducible benchmark artifact in
+the repository that records estimated versus measured peak memory as JSON and
+aggregates those artifacts into paper-ready tables. This draft describes the
+system design and artifact methodology; quantitative values should be filled
+from the released benchmark workflow before submission.
+\end{abstract}
+
+\section{Introduction}
+
+Memory failures remain one of the least ergonomic failure modes in practical
+LLM systems. The dominant production stack optimizes throughput, latency, and
+cost-per-token, yet the operational boundary is often memory rather than pure
+compute. In fine-tuning, users routinely guess a batch size, hit an OOM, and
+retry with a smaller configuration. In serving, operators guess
+\texttt{max\_num\_seqs} or a memory-utilization budget, then discover under
+real traffic that the system becomes unstable because request lengths and KV
+cache growth are highly variable.
+
+This creates a tooling gap. Existing utilities are often reactive and
+framework-specific: they assume an exception-based failure model and focus on
+training rather than serving. That assumption does not hold on Apple Silicon,
+where swap pressure can freeze the host before a Python exception is raised,
+or for inference servers, where the correct mitigation is often to stop
+routing new work rather than mutate a running engine.
+
+We argue that a practical memory-safety system for LLMs should satisfy four
+requirements. First, it should estimate memory \emph{before} execution rather
+than rely on failure-driven search. Second, it should support both training
+and serving. Third, it should remain \emph{local-first} so it can be adopted
+without mandatory infrastructure. Fourth, it should adapt online to
+framework-specific behavior that closed-form formulas cannot capture.
+
+The contribution of \textit{memory-guard} is a single software system that
+meets those constraints:
+
+\begin{enumerate}
+\item a preflight estimator for training and serving memory,
+\item runtime monitors that emit warning, load-shed, and restart signals,
+\item online adaptation via calibration and a contextual bandit policy,
+\item a framework-adapter layer that preserves engine-level safety boundaries,
+\item and a reproducible benchmark artifact packaged with the source tree.
+\end{enumerate}
+
+\section{Problem Setting}
+
+\paragraph{Training.}
+Fine-tuning memory depends on weights, optimizer state, activations,
+checkpointing strategy, sequence length, quantization width, and parameter
+efficient adaptation choices such as LoRA~\cite{hu2021lora}. The same nominal
+model can exhibit materially different peaks depending on kernel fusion,
+allocator behavior, and platform. This makes static formulas useful but
+insufficient on their own.
+
+\paragraph{Serving.}
+Inference-serving memory is dominated by model weights plus KV cache.
+PagedAttention-style systems such as vLLM~\cite{kwon2023efficient} improve
+utilization, but serving stability still depends on choosing safe concurrency
+and reacting before the allocator reaches a hard cliff. Memory pressure is
+also dynamic: long contexts, prefill bursts, and scheduler preemptions can
+change risk faster than average utilization suggests.
+
+\paragraph{Design target.}
+We focus on a deployable library rather than a new serving engine. The system
+must integrate with existing frameworks, keep the default path fully local,
+and expose signals that downstream control planes or operators can consume.
+
+\section{System Overview}
+
+The system consists of two primary execution paths.
+
+\paragraph{Preflight path.}
+Before training or serving begins, the library estimates the memory footprint
+of the requested configuration. If the estimate exceeds a configurable budget,
+it searches for a safer configuration by adjusting parameters such as batch
+size, sequence length, LoRA rank, or serving concurrency.
+
+\paragraph{Runtime path.}
+During execution, background monitors read platform-specific memory signals and
+emit callbacks. For serving, the monitor is intentionally \emph{signals-only}:
+it does not mutate a running vLLM or SGLang engine. Instead, it allows the
+caller to mark a pod unready, reduce upstream routing weight, or trigger a
+graceful restart.
+
+\paragraph{Adaptation path.}
+After runs complete, the system records measured versus estimated memory and
+updates two local learners: a correction-factor calibration store and a
+contextual bandit policy over safe configurations.
+
+\section{Memory Estimation}
+
+\subsection{Training Estimator}
+
+The training estimator predicts peak memory from model structure and
+configuration. It accounts for model weights, parameter-efficient adaptation
+state, optimizer state, activations, framework overhead, and architectural
+features such as grouped-query attention, mixture-of-experts routing, and
+FlashAttention variants~\cite{dao2022flashattention, dao2023flashattention2}.
+
+When a requested configuration does not fit the budget, the system applies a
+quality-preserving downgrade sequence: enable gradient checkpointing, reduce
+batch size, reduce sequence length, then reduce LoRA rank and adapted layers.
+This ordering encodes a practical bias toward preserving semantics before
+preserving throughput.
+
+\subsection{Serving Estimator}
+
+For inference serving, the key term is the KV-cache ceiling:
+
+\begin{equation}
+\mathrm{KV\ cache} =
+2 \times L \times H_{kv} \times d \times S \times N \times b,
+\end{equation}
+
+where $L$ is the number of layers, $H_{kv}$ is the number of KV heads, $d$ is
+head dimension, $S$ is sequence length, $N$ is the maximum number of
+concurrent sequences, and $b$ is bytes per element. The factor of two captures
+keys and values. The estimator combines this term with model weights and then
+searches for the largest $N$ that fits the budget.
+
+\section{Runtime Monitoring}
+
+\subsection{Training Monitors}
+
+The training path uses platform-specific probes. On Apple Silicon, the system
+reads MLX Metal counters; on CUDA, it uses \texttt{torch.cuda} memory APIs; on
+Linux containers, it consults PSI and cgroup limits. These signals allow the
+system to reduce effective batch size during execution when pressure rises.
+
+\subsection{Serving Monitors}
+
+The serving monitor polls KV-cache occupancy, computes utilization, and tracks
+extended signals such as allocation velocity, fragmentation ratio, and
+preemption activity when available. Two thresholds are central:
+
+\begin{itemize}
+\item warning at 80\% utilization,
+\item shed-load at 92\% utilization.
+\end{itemize}
+
+The implementation keeps this interface non-invasive: callbacks fire in user
+space while the serving engine continues draining in-flight work.
+
+\section{Online Adaptation}
+
+\subsection{Calibration}
+
+Closed-form estimates inevitably miss framework-specific allocator behavior.
+To address this, the system stores pairs of estimated and measured peak memory
+and learns a correction factor per backend using a bounded local history. This
+calibration improves future estimates without requiring any central service.
+
+\subsection{Contextual Bandit}
+
+The second learner is a tabular contextual bandit over device and model
+fingerprints. The state includes memory tier, backend, operating system,
+parameter-count bucket, and quantization width. Actions encode candidate
+configurations such as batch size, LoRA rank, sequence length, or
+\texttt{max\_num\_seqs}. The reward combines success/failure outcome with
+estimation efficiency. On cold start, the system falls back to binary search;
+as experience accumulates, the policy increasingly recommends known-good
+configurations.
+
+\section{Implementation}
+
+The system is implemented as the open-source Python package
+\texttt{ml-memguard}. The current codebase includes:
+
+\begin{itemize}
+\item training adapters for HuggingFace and Unsloth,
+\item serving adapters for vLLM and SGLang,
+\item a watchdog for auto-healing vLLM servers,
+\item Kubernetes-sidecar and CRD integrations,
+\item a local telemetry database for efficiency reports,
+\item and an optional integration surface for additional telemetry or policy
+      exchange.
+\end{itemize}
+
+The package is intentionally local-first: the default install works without
+external services, and optional integrations are discovered lazily.
+
+\section{Evaluation Methodology}
+
+The repository includes a reproducible benchmark artifact under
+\texttt{bench/}. The currently released artifact measures training-memory
+estimation accuracy on Apple Silicon / MLX. Each run emits a JSON record with
+platform metadata, model id, configuration, estimated peak memory, measured
+peak memory, and absolute percentage error.
+
+\subsection{Research Questions}
+
+\begin{itemize}
+\item \textbf{RQ1}: How accurate is the training-memory estimator before
+calibration?
+\item \textbf{RQ2}: How much does local calibration improve estimation error?
+\item \textbf{RQ3}: How often does the bandit recover a safe configuration
+faster than binary search after warm-up?
+\item \textbf{RQ4}: What is the runtime overhead of the serving monitor?
+\end{itemize}
+
+\subsection{Released Artifact Workflow}
+
+The artifact workflow is:
+
+\begin{enumerate}
+\item run \texttt{python bench/bench\_accuracy.py --output-json ...},
+\item save raw JSON artifacts under \texttt{bench/results/},
+\item aggregate them with \texttt{python bench/aggregate\_results.py},
+\item paste the resulting summary table into the manuscript.
+\end{enumerate}
+
+Table~\ref{tab:training-accuracy} is the placeholder to populate from those
+artifacts before submission.
+
+\begin{table}[t]
+\centering
+\begin{tabular}{lrrr}
+\toprule
+Platform & Runs & Mean Abs.\ Error (\%) & Max Abs.\ Error (\%) \\
+\midrule
+Fill from \texttt{bench/results/*.json} & -- & -- & -- \\
+\bottomrule
+\end{tabular}
+\caption{Training-memory estimation accuracy from the released benchmark artifact.}
+\label{tab:training-accuracy}
+\end{table}
+
+\subsection{Evaluation Gaps}
+
+The current repository already contains the serving-side implementation, but a
+dedicated serving benchmark harness still needs to be added before submission.
+That should measure:
+
+\begin{itemize}
+\item the quality of warning and shed-load signals under synthetic long-context workloads,
+\item restart recovery time for the watchdog path,
+\item and runtime overhead of polling plus optional extended signals.
+\end{itemize}
+
+\section{Discussion}
+
+The central trade-off in \textit{memory-guard} is between generality and
+precision. A pure analytical model is broadly portable but misses framework-
+specific behavior. A pure empirical approach is accurate after enough runs but
+offers no cold-start guarantees. The system therefore combines both: a formula
+for safety on the first run, then local empirical adaptation afterward.
+
+The local-first design also has strategic value. It lowers deployment friction
+and makes the library useful even in constrained or regulated environments.
+At the same time, the optional integration surface leaves room for external
+systems to consume the emitted signals without changing the OSS API.
+
+\section{Conclusion}
+
+We presented \textit{memory-guard}, a local-first system for proactive memory
+safety across LLM fine-tuning and inference serving. The system combines
+preflight estimation, runtime signaling, and lightweight online adaptation in
+a package that integrates with existing frameworks rather than replacing them.
+The repository includes a benchmark artifact that can be cited and rerun to
+populate the paper's quantitative tables. The next step is to extend that
+artifact with a serving-side evaluation harness so the empirical section
+matches the breadth of the implementation.
+
+\bibliographystyle{plain}
+\bibliography{references}
+
+\end{document}

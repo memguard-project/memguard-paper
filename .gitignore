@@ -1,0 +1,11 @@
+arxiv/*.aux
+arxiv/*.bbl
+arxiv/*.blg
+arxiv/*.log
+arxiv/*.out
+arxiv/*.fls
+arxiv/*.fdb_latexmk
+arxiv/*.synctex.gz
+bench/results/
+__pycache__/
+*.pyc
